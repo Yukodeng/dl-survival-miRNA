@@ -3,7 +3,11 @@
 # 24FEB2026 Run for new augmented data (300000) with 15 batches and partial constant BE
 # 05MAR2026 Move survival simulation to separate script and generate all at once per asso type
 #           Change to partition samples per train size and iter id to ensure non-overlap
-#           Save results per experiment condition per iteration by appending to file 
+#           Save results per experiment condition per iteration by appending to file
+# 17AUG2026 Commented out lasso analysis to test on oracle models behavior 
+#           i.e., ~0.5 test c-index for stratified models when non-linear associations
+# 21AUG2026 Fixed stratified oracle model train set transformation function and reran results 
+# 25SEP2026 Decided to discard nl-sine conditions d/t lack of real-world representation
 ############################################################################# #
 library(ggsurvfit)
 library(survival)
@@ -20,327 +24,61 @@ options(stringsAsFactors = F)
 Sys.setenv("RCPP_PARALLEL_BACKEND" = "single")
 
 # Set working directory and load functions ----------------------------------
-
 setwd("~/dl-survival-miRNA/")
-source("scripts/utils/norm.R")
-# [NOTE] First time: make sure to run script for simulating survial outcome
-# source("scripts/simulate-survival-outcome.R")
-
 set.seed(1234)
 
-# Load Raw Augmented Gene Counts --------------------------------------------
-
+# ---- Load Raw Augmented Gene Counts --------------------------------------------
+# [NOTE] First time: make sure to run script for simulating survial outcome
+# source("scripts/simulate-survival-outcome.R")
+sim.data = read_parquet(file.path("data", "simGeneExp_full_preprocessed.parquet"))  # raw data
 g.names = read.csv("data/augmentation_miRNA_names_538.csv")$gene # gene names
 
-sim.data = read_parquet(file.path(
-  "data", "simGeneExp_full_preprocessed.parquet"
-))
 
-# ---- Helper functions ----------------------------------------------------
-
-## --- Normalization map and implement tool ----
-norm_map <- list(
-  `0` = list(name = "None", fun = NULL),
-  `1` = list(name = "TC", fun = norm.TC),
-  `2` = list(name = "UQ", fun = norm.UQ),
-  `3` = list(name = "TMM", fun = norm.TMM),
-  `4` = list(name = "Quantile", fun = NULL),
-  `5` = list(name = "DEseq", fun = norm.DESeq),
-  `6` = list(name = "Med", fun = norm.med)
-)
-
-apply_sf_then_log <- function(x_count, sf) {
-  x_count_norm <- t(t(x_count) / sf)
-  log(x_count_norm + 0.5)
-}
-
-## ---- Train and test set indexing -----------
-alloc_counts <- function(n, n_batch, iter_i) {
-  # Split n_total across batches: base or base+1, rotating which batches get +1 by iter_i
-  batches <- seq_len(n_batch)
-  base <- n %/% n_batch
-  r <- n %% n_batch
-  start <- (iter_i %% n_batch) + 1
-  order <- c(batches[start:n_batch], batches[1:(start - 1)])
-  plus_one <- order[seq_len(r)]
-
-  setNames(base + as.integer(batches %in% plus_one), batches)
-}
-
-# train_size=500
-# test_size=1000
-# iter_i=21
-# n_batch = 15
-# max_train_per_batch = ceiling(5000 / n_batch)
-# N = 20000
-
-extract_split_ids <- function(train_size, test_size, iter_i, max_train_per_batch, n_batch = 15, N = 20000) {
-  key <- paste0("train", train_size, "_iter", iter_i)
-
-  max_test_per_batch <- ceiling(test_size / n_batch)
-  chunk_len <- max_train_per_batch + max_test_per_batch
-  train_counts <- alloc_counts(train_size, n_batch, iter_i)
-  test_counts <- alloc_counts(test_size, n_batch, iter_i)
-
-  start <- (iter_i - 1) * chunk_len + 1
-  end <- iter_i * chunk_len
-  test_start <- max_train_per_batch + 1
-  train_idx <- integer(0)
-  test_idx <- integer(0)
-
-  for (b in 1:n_batch) {
-    chunk <- ((b - 1) * N + start):((b - 1) * N + end)
-    tr_take <- unname(train_counts[b])
-    te_take <- unname(test_counts[b])
-    
-    # train: from front of chunk
-    train_idx_b <- chunk[seq_len(tr_take)]
-    # test: from fixed idx to avoid any overlap with train across train sizes
-    test_idx_b <- chunk[test_start:(test_start + te_take - 1)]
-
-    train_idx <- c(train_idx, train_idx_b)
-    test_idx <- c(test_idx, test_idx_b)
-  }
-  list(
-    key = key,
-    train_idx = train_idx,
-    test_idx = test_idx,
-    train_counts = train_counts,
-    test_counts = test_counts
-  )
-}
-
-## ---- Transform dat to nonlinear form -----------
-x0_transform <- function(sim.dataType, x0, interact.gene = NULL) {
-  if (grepl("linear", sim.dataType)) { #%in% c('linear-moderate', 'linear-weak')) {
-    return(NULL)
-  }
-  ## 10 quadratic terms -------------------
-  if (sim.dataType == 'nl-quadratic') {
-    x0_t = apply(x0, 2, scale)^2 ## scale across 2=columns (genes)
-
-    ## 10 quadratic with intercept ----------
-  } else if (sim.dataType == 'nl-shiftquad') {
-    x0_scaled = apply(x0, 2, scale)
-    c = apply(x0_scaled, 2, median)
-    x0_t = sweep(x0_scaled, 2, c, "-")^2 # element-wise x0_tansformation
-
-    ## 10 interaction terms ----------------
-  } else if (sim.dataType == 'nl-interaction') {
-    x0_scaled = apply(x0, 2, scale)
-    interact.gene.x = x0_scaled[, interact.gene]
-    x0_t = sweep(x0_scaled, 1, interact.gene.x, FUN = "*")
-
-    ## 10 sine terms ----------------------
-  } else if (sim.dataType == 'nl-sine') {
-    x0_t = sin(x0)
-  } else {
-    stop("Unknown sim.dataType: ", sim.dataType)
-  }
-  return(as.data.frame(x0_t))
-}
-
-## ----- plot KM curves -----
-plot_KM <- function(df) {
-  fig <- survfit(
-    Surv(time, status) ~ type,
-    data = df,
-    conf.type = "log-log") |>
-    ggsurvfit() +
-    labs(
-      title = 'Survival',
-      x = 'Time',
-      y = 'Survival Probability'
-    ) +
-    coord_cartesian(ylim = c(0, 1)) +
-    scale_y_continuous(breaks = seq(0, 1, by = 0.2)) +
-    add_confidence_interval() +
-    add_risktable() +
-    add_quantile(y_value = 0.5, color = "gray50", linewidth = 0.75) +
-    theme_bw()
-
-  print(fig)
-}
-
-## ----- Fit CoxPH with ridge fallback and apply to test ----
-# X=x0_train
-# y=y_train
-# beta_init = NULL
-# theta = 1
-# stratify = T
-fit_coxph_safe <- function(formula, X, y, beta_init = NULL, theta = 1, stratify = 0) {
-  df <- data.frame(cbind(X, y))
-  X <- as.matrix(X)
-  if (!is.null(beta_init)) {
-    fit <- coxph(
-      formula = formula,
-      data = df,
-      x = TRUE,
-      y = TRUE,
-      init = beta_init,
-      control = coxph.control(iter.max = 0)
-    )
-  } else {
-    fit <- tryCatch(
-      coxph(formula = formula, data = df, x = TRUE, y = TRUE),
-      warning = function(w) w,
-      error = function(e) e
-    )
-    if (inherits(fit, "warning") || inherits(fit, "error")) {
-      # rhs <- paste0( "ridge(", paste(colnames(X), collapse = ","), ", theta=", theta,")")
-      rhs <- paste0( "ridge(X, theta=", theta,")")
-      if (stratify) {
-        rhs <- paste(rhs, "+ strata(batch_id)")
-      }
-      f2 <- as.formula(paste("Surv(time, status) ~", rhs))
-      fit <- coxph(formula = f2, data = df, x = TRUE, y = TRUE)
-    }
-  }
-  fit
-}
-
-## ----- Evaluation functions ------------------------
-get_IBS_score <- function(
-  df,
-  fit,
-  time_col = "time",
-  status_col = "status",
-  k_times = 20
-) {
-  stopifnot(is.data.frame(df))
-  # stopifnot(all(
-  #   all.vars(fit$formula) %in% names(df) | all.vars(fit$formula) %in% c("Surv")
-  # ))
-  # Time grids: k_times equally spaced points between the min and max EVENT times
-  events <- df[[status_col]] == 1
-  times <- seq(
-    ceiling(min(df[events, time_col])),
-    floor(max(df[events, time_col])),
-    length.out = k_times
-  )
-  # Compute Brier curves and IBS (IPCW with KM for censoring)
-  ibs <- tryCatch({
-    pec <- pec(
-        object = list('coxph' = fit),
-        formula = f.pec, #fit$formula,
-        data = df,
-        times = times,
-        exact = F,
-        reference = F,
-        cens.model = "cox",
-        keep.matrix = F
-      )
-    as.numeric(crps(pec)) # CRPS to extract IBS
-    
-  }, error = function(e) {
-    NA_real_
-    #   pec(
-    #     object = list('coxph' = fit),
-    #     formula = Surv(time, status) ~ 1,
-    #     data = df,
-    #     times = times,
-    #     exact = F,
-    #     reference = F,
-    #     cens.model = "marginal",
-    #     keep.matrix = F
-    # )
-  })
-  return(ibs)
-}
-
-cox_metrics <- function(X, y, fit, k_times = 20) {
-  cindex <- summary(fit)$concordance[1]
-  ibs <- get_IBS_score(
-    df = data.frame(cbind(X, y)),
-    fit = fit,
-    k_times = k_times
-  )
-  list(cindex = cindex, ibs = ibs)
-}
-
-## ---- Save results ---------------------------------
-metric_log_init <- function() {
-  tibble::tibble(
-    batch_type = character(), # "BEXXAssoxx"
-    norm_type = character(),  # "normXX"
-    data_type = character(),
-    n_train = integer(),
-    iter = integer(),
-    event_rate = numeric(),
-    stratified = logical(),
-    model = character(),     # "oracle-linear", "oracle-nl", "lasso"
-    dataset = character(),   # "train" / "test"
-    cind = numeric(),
-    ibs = numeric(),
-    lambda = numeric()       # NA unless lasso
-  )
-}
-
-metric_log_add <- function(
-  log,
-  batchNormType, data_type, iter_i, train_size, ev_rate, stratify, model, dataset, metrics, lambda = NA_real_,
-  out_dir = NULL # provide meta results file path if want to append per iteration
-) {
-  parts = stringr::str_split(batchNormType, "_", simplify = T)
-  new_row <- tibble::tibble(
-      batch_type=parts[1], 
-      norm_type=parts[2],
-      data_type=data_type,
-      n_train = train_size,
-      iter = iter_i,
-      event_rate = ev_rate,
-      stratified = stratify,
-      model, dataset,
-      cind = metrics$cindex, ibs = metrics$ibs, lambda
-    )
-  # append one line each function call
-  if (!is.null(out_dir)) {
-    dir.create(dirname(out_dir), showWarnings = FALSE, recursive = TRUE)
-    write.table(
-      new_row, file = out_dir, row.names = FALSE,
-      col.names = !file.exists(out_dir),  # write header only once
-      append = file.exists(out_dir),
-      quote = FALSE, sep = "\t"
-    )
-  }
-  dplyr::bind_rows(log, new_row)
-}
+# ---- Helper functions -------------------------------------------------
+source(here::here("scripts", "utils", "norm.R"))
+source(here::here("scripts", "utils", "utils.R"))
 
 
+# -----------------------------------------------------------------------
 # ---- Main function ----------------------------------------------------
-
-# N = 20000; P = 538; n_batch = 15
+# -----------------------------------------------------------------------
+# N = 20000
+# P = 538
+# n_batch = 15
 # test_size = 1000
 # max_train_size = 10000
-# rho_cutoff = 0.9
-# sim.dataType = stringr::str_split(dataType_list[1], "-p")[[1]][1]
-# p = stringr::str_split(dataType_list[1], "-p")[[1]][2]
-# train_sizes = c(100, 200, 500, 1000) #2000, 5000, 10000),
-# splits_per_size = c(3, 5, 5, 5) #10, 10, 10),
+# train_sizes = c(100, 200, 500, 1000, 5000)
+# splits_per_size = c(3, 5, 5, 5, 10)
 # n_iter = 20
+# sim.dataType = "nl-interaction"
+# p = 30
 # he_train = 0
 # he_test = 0
 # beta_sort_train = 0
 # beta_sort_test = 0
 # norm_type = 0
+# rho_cutoff = 0.9
 # plot_km = T
-# save_surv_data = T
-# save_gene_data = T
+# save_surv_data = F
+# save_gene_data = F
 # run_analysis = T
 # stratify = 1
+# theta = 5
+# save_beta = F
 # save_results = F
 # surv_folder = "sim_surv"
-# results_file = "model_results_p30_v2.csv"
+# results_file = "nl-interaction-oracle-rerun"
+# date = NULL
 sim.survdata <- function(
   sim.data,
   N = 20000, P = 538, n_batch = 15,
   test_size = 1000,
   max_train_size = 10000,
-  train_sizes = c(100, 200, 500, 1000, 2000, 5000, 10000),
-  splits_per_size = c(3, 5, 5, 5, 10, 10, 10),
+  train_sizes = c(100, 200, 500, 1000, 5000, 10000),
+  splits_per_size = c(3, 5, 5, 5, 10, 10),
   n_iter = 20,
-  sim.dataType = NULL, # "linear-moderate", "nl-quadratic"
-  p = NULL, # 2, 5, 10, 30, 60
+  sim.dataType = NULL, # "linear", "nl-quadratic"
+  p = NULL,            # "5-2x", 5, 10, 30, "30-2x"
   he_train = 0,
   he_test = 0,
   beta_sort_train = 0,
@@ -352,6 +90,8 @@ sim.survdata <- function(
   save_gene_data = T,
   run_analysis = T,
   stratify = 1,
+  theta = 5,
+  save_beta = T,
   save_results = T,
   surv_folder = "sim_surv",
   results_file = NULL,
@@ -366,9 +106,8 @@ sim.survdata <- function(
 
   # Code scenario name ---
   # e.g., "BE11Asso00_normTC" ({batchType}_norm{normType})
-  convert_num_to_indicator <- function(x) {
-    case_when(x > 0 ~ 1, x == 0 ~ 0, x < 0 ~ -1)
-  }
+  convert_num_to_indicator <- function(x) case_when(x > 0 ~ 1, x == 0 ~ 0, x < 0 ~ -1)
+
   sort_train = convert_num_to_indicator(beta_sort_train)
   sort_test = convert_num_to_indicator(beta_sort_test)
   batchNormType <- glue::glue(
@@ -380,9 +119,9 @@ sim.survdata <- function(
 
   results <- metric_log_init()
   if (run_analysis) {
+    results.dir <- file.path("results", "models", batchNormType, sim.dataType.p, "cox")
     if (!save_results) out_dir <- NULL
     else {
-      results.dir <- file.path("results", "models", batchNormType, sim.dataType.p, "cox")
       dir.create(results.dir, showWarnings = F, recursive = T)
 
       if (is.null(results_file)) {
@@ -394,15 +133,14 @@ sim.survdata <- function(
   }
 
   # Start Loop ----------------------------------------------------
-  
   message(glue::glue("Starting simulation for {batchNormType}-{sim.dataType} (p={p})"))
 
   for (train_size in train_sizes) {
-# train_size=500
+  # train_size = 200
     n_splits <- splits_per_size[which(train_sizes == train_size)]
 
     for (iter_i in seq_len(n_iter)) {
-# iter_i = 1
+  # iter_i = 1
       message(paste0("Train size: ", train_size, " (Iteration ", iter_i, ")\n"))
 
       ## 1. Prepare data split ------------------------------------
@@ -426,7 +164,6 @@ sim.survdata <- function(
 
       ## 2. Get simulated survival outcome ----------------------------
 
-      ## [TEMPORARY SURV FOLDER!!]
       surv.file <- file.path("data", surv_folder, glue::glue("simSurv_{sim.dataType.p}_full.csv"))
       surv.out <- read.csv(surv.file)
 
@@ -499,7 +236,7 @@ sim.survdata <- function(
           id.new[train_size] = id[!(id %in% id.new)]
 
           # Sort batch effect
-          ### [Per Andy 7/21/2025
+          ### [Per Andy 7/21/2025]
           ### Should be “batch.train.log = batch.obs.sorted+ xtrue.train.log[id.new,]”,
           ### i.e. it is the xtrue.train.log that needs to be partially sorted by id.new, but batch.obs.sorted.
           ### This is because in line 618 you sort t.train by id.new.
@@ -705,49 +442,89 @@ sim.survdata <- function(
         x_test = x.test
 
         # select true markers for oracle analysis (read from presaved beta values)
-        beta.file <- file.path("data", surv_folder, glue::glue("beta0-p{p}.csv"))
-        selected.geneid <- read.csv(beta.file)[,1]
+        beta.file <- if (grepl("main", sim.dataType))  {
+          file.path("data", surv_folder, glue::glue("beta0-main-p{p}.csv"))
+        } else {
+          file.path("data", surv_folder, glue::glue("beta0-p{p}.csv"))
+        }
+        beta.terms <- read.csv(beta.file)[, 1]
+        selected.geneid <- if (p!=0) unique(sub("_x_.*", "", beta.terms)) else c()
+        interact.gene <- if (any(grepl("_x_", beta.terms))) {
+          sub(".*_x_", "", grep("_x_", beta.terms, value = TRUE)[1])
+        } else NULL
 
         exclude_true <- intersect(unique(exclude_train), selected.geneid)
-
         message(paste("\texcluded", length(unique(exclude_train)), "markers with corr >", rho_cutoff))
         # message(paste(unique(exclude_train), collapse = ", "))
         message(paste("\texcluded",length(exclude_true),"true markers:\n", paste(exclude_true, collapse = ", ")))
 
         x0_train = x.train[, selected.geneid]
-        x0_test = x.test[, selected.geneid]
-        y_train = sim.train[,c('time', 'status','batch_id')]
-        y_test = sim.test[,c('time', 'status', 'batch_id')]
+        x0_test  = x.test[, selected.geneid]
+        y_train  = sim.train[,c('time', 'status','batch_id')]
+        y_test   = sim.test[ ,c('time', 'status', 'batch_id')]
 
-        ## * ---- Oracle linear (non-strat) ----------------------
-        formula <- as.formula(glue::glue(
-            "Surv(time, status) ~ {paste(colnames(x0_train), collapse = '+')}"
-          ))
-        
-        coxfit_o <- fit_coxph_safe(formula, x0_train, y_train)
-        metrics_o_tr <- cox_metrics(x0_train, y_train, coxfit_o)
-        coxfit_o_test <- fit_coxph_safe(formula, x0_test, y_test, beta_init = summary(coxfit_o)$coefficient[, 1])
-        metrics_o_te <- cox_metrics(x0_test, y_test, coxfit_o_test)
-        
-        ## * ---- Oracle nonlinear (optional) --------------------
-        metrics_nl_tr <- metrics_o_tr
-        metrics_nl_te <- metrics_o_te
+        if (p != 0) {
 
-        if (!grepl("linear", sim.dataType)) { #%in% c("linear-moderate", "linear-weak")) {
+          ## * ---- Oracle linear (non-strat) ----------------------            
+          formula.str <- paste("Surv(time, status) ~", paste(colnames(x0_train), collapse = "+"))
+          formula <- as.formula(formula.str)
+          formula_s <- as.formula(paste(formula.str, "+ strata(batch_id)"))
+          
+          ### non-stratified train scores
+          coxfit_o <- fit_coxph_safe(formula, x0_train, y_train)
+          metrics_o_tr <- cox_metrics(x0_train, y_train, coxfit_o)
 
-          if (sim.dataType=='nl-interaction') interact.gene <- "hsa.miR.33a.1"
-          x0_t_train <- x0_transform(sim.dataType, x0_train, interact.gene)
-          x0_t_test <- x0_transform(sim.dataType, x0_test, interact.gene)
+          ### non-stratified test scores
+          beta_o <- summary(coxfit_o)$coefficient[, 1]
+          coxfit_o_test <- fit_coxph_safe(formula, x0_test, y_test, beta_init = beta_o)
+          metrics_o_te <- cox_metrics(x0_test, y_test, coxfit_o_test)
 
-          coxph_nl <- fit_coxph_safe(formula, x0_t_train, y_train)
-          metrics_nl_tr <- cox_metrics(x0_t_train, y_train, coxph_nl)
+          ### [NEW 6/2026] stratified c-index
+          coxfit_o_test_s <- fit_coxph_safe(formula_s, x0_test, y_test, beta_init = beta_o, stratify = 1)
+          metrics_o_te_s <- cox_metrics(x0_test, y_test, coxfit_o_test_s, stratify = 1)
 
-          beta_nl <- summary(coxph_nl)$coefficient[, 1]
-          coxph_nl_test <- fit_coxph_safe(formula, x0_t_test, y_test, beta_init = beta_nl)
-          metrics_nl_te <- cox_metrics(x0_t_test,  y_test, coxph_nl_test)
+          ## * ---- Oracle nonlinear (optional) --------------------
+          metrics_nl_tr   <- metrics_o_tr
+          metrics_nl_te   <- metrics_o_te
+          metrics_nl_te_s <- metrics_o_te_s
+          beta_nl         <- beta_o
+
+          if (!grepl("linear", sim.dataType)) {
+
+            if (grepl('nl-interaction', sim.dataType)) {
+              interact.gene <- switch(as.character(p),
+                '5'    = 'hsa.miR.598.1',
+                '5-2x' = 'hsa.miR.598.1',
+                '10'   = 'hsa.miR.887.1',
+                '30'   = 'hsa.miR.3117.1',
+                '30-2x'= 'hsa.miR.3117.1'
+              )
+            }
+            x0_t_train <- x0_transform(sim.dataType, x0_train, interact.gene)
+            x0_t_test  <- x0_transform(sim.dataType, x0_test, interact.gene)
+
+            ### non-strat train scores
+            coxph_nl <- fit_coxph_safe(formula, x0_t_train, y_train)
+            metrics_nl_tr <- cox_metrics(x0_t_train, y_train, coxph_nl)
+
+            ### non-strat test scores
+            beta_nl <- summary(coxph_nl)$coefficient[, 1]
+            coxph_nl_test <- fit_coxph_safe(formula, x0_t_test, y_test, beta_init = beta_nl)
+            metrics_nl_te <- cox_metrics(x0_t_test, y_test, coxph_nl_test)
+
+            ### [NEW 6/2026] stratified test scores
+            coxfit_nl_test_s <- fit_coxph_safe(formula_s, x0_t_test, y_test, beta_init = beta_nl, stratify = 1)
+            metrics_nl_te_s <- cox_metrics(x0_t_test, y_test, coxfit_nl_test_s, stratify = 1)
+          }
+        } else {
+          metrics_nl_tr   <- metrics_o_tr <- 
+            metrics_nl_te   <- metrics_o_te <- 
+            metrics_nl_te_s <- metrics_o_te_s <- 
+            beta_nl         <- beta_o <- list(cindex = NA_real_, pred_dev = NA_real_, ibs = NA_real_)
         }
-        
+
         ## * ---- Lasso (non-strat) ----------------------------------
+
         cv_l = cv.glmnet(
           as.matrix(x_train), # as.matrix(x_train[,lkhd_u >= lkhd_p_thres]),
           Surv(y_train$time, y_train$status),
@@ -770,50 +547,76 @@ sim.survdata <- function(
         b_l_temp = as.vector(coef(glmnet_l))
         b_l_sel = b_l_temp[b_l_temp != 0]
 
-        metrics_l_tr <- metrics_l_te <-list(cindex = NA_real_, ibs = NA_real_)   
+        metrics_l_tr <- metrics_l_te <- metrics_l_te_s <- list(cindex = NA_real_, pred_dev = NA_real_, ibs = NA_real_)
         if (length(b_l_sel) > 0) {
           x_train_sel <- data.frame(x_train[, b_l_temp != 0, drop = FALSE])
           x_test_sel <- data.frame(x_test[, colnames(x_train_sel), drop = FALSE])
-          formula_l <- as.formula(glue::glue(
-            "Surv(time, status) ~ {paste(colnames(x_train_sel), collapse='+')}"
-          ))
+
+          formula_l.str <- glue::glue("Surv(time, status) ~ {paste(colnames(x_train_sel), collapse='+')}")
+          formula_l <- as.formula(formula_l.str)
+          formula_ls <- as.formula(paste(formula_l.str, "+ strata(batch_id)")) 
+
+          ### non-strat train scores
           coxph_l <- fit_coxph_safe(formula_l, x_train_sel, y_train, beta_init = b_l_sel)
-          metrics_l_tr <- cox_metrics( x_train_sel, y_train,coxph_l)
+          metrics_l_tr <- cox_metrics(x_train_sel, y_train,coxph_l)
+
+          ## non-strat test scores
           coxph_l_test <- fit_coxph_safe(formula_l, x_test_sel, y_test, beta_init = b_l_sel)
-          metrics_l_te <- cox_metrics( x_test_sel, y_test,coxph_l_test)
+          metrics_l_te <- cox_metrics(x_test_sel, y_test, coxph_l_test)
+
+          ### [NEW 6/2026] stratified c-index
+          coxfit_l_test_s <- fit_coxph_safe(formula_ls, x_test_sel, y_test, beta_init = b_l_sel, stratify = 1)
+          metrics_l_te_s <- cox_metrics(x_test_sel, y_test, coxfit_l_test_s, stratify = 1)
         }
 
         if (stratify) {
 
-          ## * ---- Oracle linear (strat) --------------------------
-          formula <- as.formula(paste(
-            "Surv(time, status) ~", paste(colnames(x0_train), collapse = "+"), "+ strata(batch_id)"
-          ))
-          coxph_os <- fit_coxph_safe(formula, x0_train, y_train, stratify = T)
-          metrics_os_tr <- cox_metrics(x0_train, y_train, coxph_os)
-          coxph_os_test <- fit_coxph_safe(
-            formula, x0_test, y_test, 
-            beta_init=summary(coxph_os)$coefficient[, 1], 
-            stratify = T)
-          metrics_os_te <- cox_metrics(x0_test, y_test, coxph_os_test)
+          if (p != 0) {
 
-          ## * ---- Oracle nonlinear (strat) -------------------------
-          metrics_nls_tr <- metrics_os_tr
-          metrics_nls_te <- metrics_os_te #list(cindex = NA_real_, ibs = NA_real_)
-          
-          if (!grepl("linear", sim.dataType)) { #%in% c("linear-moderate", "linear-weak")) {
-            x0_t_train <- x0_transform(sim.dataType, x0_train, interact.gene = interact.gene)
-            x0_t_test <- x0_transform(sim.dataType, x0_train, interact.gene = interact.gene)
+            ## * ---- Oracle linear (strat) --------------------------
+            ### stratified trainc-index 
+            coxph_os <- fit_coxph_safe(formula_s, x0_train, y_train, stratify = T)
+            metrics_os_tr <- cox_metrics(x0_train, y_train, coxph_os, stratify = T)
 
-            coxph_nls <- fit_coxph_safe(formula, x0_t_train, y_train, stratify = stratify)
-            metrics_nls_tr <- cox_metrics(x0_t_train, y_train, coxph_nls)
+            ### stratified test c-index
+            beta_os <- summary(coxph_os)$coefficient[, 1]
+            coxph_os_test <- fit_coxph_safe(formula_s, x0_test, y_test, beta_init=beta_os, stratify = 1)
+            metrics_os_te <- cox_metrics(x0_test, y_test, coxph_os_test, stratify = T)
 
-            beta_nls <- summary(coxph_nls)$coefficient[, 1]
-            coxph_nls_test <- fit_coxph_safe(formula, x0_t_test, y_test, beta_init = beta_nls, stratify = stratify)
-            metrics_nls_te <- cox_metrics(x0_t_test, y_test, coxph_nl_test)
+            ### [NEW 5/21/2026] non-stratified c-index 
+            coxph_os_test_ns <- fit_coxph_safe(formula, x0_test, y_test, beta_init=beta_os, stratify = 0)
+            metrics_os_te_ns <- cox_metrics(x0_test, y_test, coxph_os_test_ns, stratify = 0)
+
+            ## * ---- Oracle nonlinear (strat) -------------------------
+            
+            metrics_nls_tr    <- metrics_os_tr
+            metrics_nls_te    <- metrics_os_te
+            metrics_nls_te_ns <- metrics_os_te_ns
+            beta_nls          <- beta_os
+            if (!grepl("linear", sim.dataType)) {
+
+              ## stratified train c-index
+              coxph_nls <- fit_coxph_safe(formula_s, x0_t_train, y_train, stratify = 1)
+              metrics_nls_tr <- cox_metrics(x0_t_train, y_train, coxph_nls, stratify = 1)
+
+              ### stratified test c-index 
+              beta_nls <- summary(coxph_nls)$coefficient[, 1]
+              coxph_nls_test <- fit_coxph_safe(formula_s, x0_t_test, y_test, beta_init = beta_nls, stratify = 1)
+              metrics_nls_te <- cox_metrics(x0_t_test, y_test, coxph_nls_test, stratify = 1)
+
+              ### [NEW 5/21/2026] non-stratified test c-index 
+              coxph_nls_test_ns <- fit_coxph_safe(formula, x0_t_test, y_test, beta_init = beta_nls, stratify = 0)
+              metrics_nls_te_ns <- cox_metrics(x0_t_test, y_test, coxph_nls_test_ns, stratify = 0)
+            }
+          } else {
+            metrics_nls_tr      <- metrics_os_tr <- 
+              metrics_nls_te    <- metrics_os_te <- 
+              metrics_nls_te_ns <- metrics_os_te_ns <- 
+              beta_nls          <- beta_os <- list(cindex = NA_real_, pred_dev = NA_real_, ibs = NA_real_)
           }
 
           ## * ---- LASSO (strat with manual CV) ----------------------
+
           folds <- caret::createMultiFolds(
             y_train$batch_id,
             k = n_splits,
@@ -852,10 +655,12 @@ sim.survdata <- function(
             cv_cindex = cbind(cv_cindex, val_cindex)
           }
 
-          metrics_ls_tr <- metrics_ls_te <- list(cindex = NA_real_, ibs = NA_real_)   
+          metrics_ls_tr <- metrics_ls_te <- metrics_ls_te_ns <-
+            list(cindex = NA_real_, pred_dev = NA_real_, ibs = NA_real_) 
+          
           if (!is.null(lasso_final) && any(colSums(!is.na(cv_cindex)) > 0)) {
+          
             lambda_ls = lasso_final$lambda[which.max(rowMeans(cv_cindex, na.rm = T))]
-
             glmnet_ls = glmnet(
               as.matrix(x_train), # as.matrix(x_train[,lkhd_u >= lkhd_p_thres]),
               stratifySurv(
@@ -872,13 +677,20 @@ sim.survdata <- function(
             if (length(b_ls_sel) > 0) {
               x_train_sel = data.frame(x_train[, b_ls_temp != 0, drop = FALSE])
               x_test_sel = data.frame(x_test[, colnames(x_train_sel), drop = FALSE])
-              formula_ls <- as.formula(glue::glue(
-                "Surv(time, status) ~ {paste(colnames(x_train_sel), collapse='+')} + strata(batch_id)"
-              ))
+              formula_ls.str <- glue::glue("Surv(time, status) ~ {paste(colnames(x_train_sel), collapse='+')}")
+              formula_l <-  as.formula(formula_ls.str)
+              formula_ls <- as.formula(paste(formula_ls.str, "+ strata(batch_id)"))
+
               coxph_ls <- fit_coxph_safe(formula_ls, x_train_sel, y_train, beta_init = b_ls_sel)
-              metrics_ls_tr <- cox_metrics(x_train_sel, y_train, coxph_ls)
-              coxph_ls_test <- fit_coxph_safe(formula_ls, x_test_sel, y_test, beta_init = b_ls_sel)
-              metrics_ls_te <- cox_metrics(x_test_sel, y_test,coxph_ls_test)
+              metrics_ls_tr <- cox_metrics(x_train_sel, y_train, coxph_ls, stratify = 1)
+
+              ### stratified test C-index
+              coxph_ls_test <- fit_coxph_safe(formula_ls, x_test_sel, y_test, beta_init = b_ls_sel, stratify = 1)
+              metrics_ls_te <- cox_metrics(x_test_sel, y_test,coxph_ls_test, stratify = 1)
+
+              ### non-stratified test C-index
+              coxph_ls_test_ns <- fit_coxph_safe(formula_l, x_test_sel, y_test, beta_init = b_ls_sel, stratify = 0)
+              metrics_ls_te_ns <- cox_metrics(x_test_sel, y_test, coxph_ls_test_ns, stratify = 0)
             }
           } else {
             message("⚠All folds failed or no valid C-index values — setting lambda_min = NA")
@@ -886,21 +698,43 @@ sim.survdata <- function(
           }
         } # end of stratified analysis
 
-        ## * ---- Save model results ------------
-        # Log results per iteration
-        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, tr_ev_rate, stratify=F, "oracle-linear", "train", metrics_o_tr, out_dir=out_dir)
-        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, te_ev_rate, stratify=F, "oracle-linear", "test", metrics_o_te, out_dir=out_dir)
-        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, tr_ev_rate, stratify=F, "oracle-nl", "train", metrics_nl_tr, out_dir=out_dir)
-        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, te_ev_rate, stratify=F, "oracle-nl", "test", metrics_nl_te, out_dir=out_dir)
-        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, tr_ev_rate, stratify=F, "lasso", "train", metrics_l_tr, lambda_l, out_dir=out_dir)
-        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, te_ev_rate, stratify=F, "lasso", "test", metrics_l_te, lambda_l, out_dir=out_dir)
-        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, tr_ev_rate, stratify=T, "oracle-linear", "train", metrics_os_tr, out_dir=out_dir)
-        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, te_ev_rate, stratify=T, "oracle-linear", "test", metrics_os_te, out_dir=out_dir)
-        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, tr_ev_rate, stratify=T, "oracle-nl", "train", metrics_nls_tr, out_dir=out_dir)
-        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, te_ev_rate, stratify=T, "oracle-nl", "test", metrics_nls_te, out_dir=out_dir)
-        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, tr_ev_rate, stratify=T, "lasso", "train", metrics_ls_tr, lambda_ls, out_dir=out_dir)
-        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, te_ev_rate, stratify=T, "lasso", "test", metrics_ls_te, lambda_ls, out_dir=out_dir)
-
+        ## * ---- Save model results per iteration ------------
+        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, tr_ev_rate, stratify=F, "oracle-linear", "train", metrics_ns=metrics_o_tr, out_dir=out_dir)
+        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, te_ev_rate, stratify=F, "oracle-linear", "test", metrics_o_te_s, metrics_o_te, out_dir=out_dir)
+        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, tr_ev_rate, stratify=F, "oracle-nl", "train", metrics_ns=metrics_nl_tr, out_dir=out_dir)
+        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, te_ev_rate, stratify=F, "oracle-nl", "test", metrics_nl_te_s, metrics_nl_te, out_dir=out_dir)
+        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, tr_ev_rate, stratify=F, "lasso", "train", metrics_ns=metrics_l_tr, lambda=lambda_l, out_dir=out_dir)
+        results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, te_ev_rate, stratify=F, "lasso", "test", metrics_l_te_s, metrics_l_te, lambda=lambda_l, out_dir=out_dir)
+        if (stratify) {
+          results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, tr_ev_rate, stratify=T, "oracle-linear", "train", metrics_s=metrics_os_tr, out_dir=out_dir)
+          results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, te_ev_rate, stratify=T, "oracle-linear", "test", metrics_os_te, metrics_os_te_ns, out_dir=out_dir)
+          results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, tr_ev_rate, stratify=T, "oracle-nl", "train", metrics_s=metrics_nls_tr, out_dir=out_dir)
+          results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, te_ev_rate, stratify=T, "oracle-nl", "test", metrics_nls_te, metrics_nls_te_ns, out_dir=out_dir)
+          results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, tr_ev_rate, stratify=T, "lasso", "train", metrics_s=metrics_ls_tr, lambda=lambda_ls, out_dir=out_dir)
+          results <- metric_log_add(results, batchNormType, sim.dataType.p, iter_i, train_size, te_ev_rate, stratify=T, "lasso", "test", metrics_ls_te, metrics_ls_te_ns, lambda=lambda_ls, out_dir=out_dir)
+        }
+        
+        ## * ------- [TEMP] save lasso/oracle beta estimates ------- *
+        if (save_beta) {
+          beta_out_dir <- file.path(results.dir, "oracle_beta_hats.csv")
+          beta_df <- bind_rows(
+            c(model="oracle (linear)", stratified="non-stratified", n_train=train_size, iter=iter_i, lambda=NA, beta_o), 
+            c(model="oracle", stratified="non-stratified", n_train=train_size, iter=iter_i, lambda=NA, beta_nl), 
+          )
+          if (stratify) {
+            beta_df <- bind_rows(beta_df,
+              c(model="oracle (linear)", stratified="stratified", n_train=train_size, iter=iter_i, lambda=NA, beta_os), 
+              c(model="oracle", stratified="stratified", n_train=train_size, iter=iter_i, lambda=NA, beta_nls), 
+            )
+          }
+          dir.create(dirname(beta_out_dir), showWarnings = FALSE, recursive = TRUE)
+          write.table(
+            beta_df, file = beta_out_dir, row.names = FALSE,
+            col.names = !file.exists(beta_out_dir),  # write header only once
+            append = file.exists(beta_out_dir),
+            quote = FALSE, sep = "\t"
+          )
+        }
       } # end of run_analysis
     } # end of all iter for loop
   } # end of all subsets for loop

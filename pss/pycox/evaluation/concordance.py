@@ -90,21 +90,30 @@ def concordance_td(durations, events, surv, surv_idx, method='adj_antolini'):
     """
     if np.isfortran(surv):
         surv = np.array(surv, order='C')
+        
     assert durations.shape[0] == surv.shape[1] == surv_idx.shape[0] == events.shape[0]
     assert type(durations) is type(events) is type(surv) is type(surv_idx) is np.ndarray
+    
     if events.dtype in ('float', 'float32'):
         events = events.astype('int32')
+        
     if method == 'adj_antolini':
         is_concordant = _is_concordant
         is_comparable = _is_comparable
-        ## update 07/21/2025 (YD): also return total number of comparable pairs 
-        return (_sum_concordant_disc(surv, durations, events, surv_idx, is_concordant) /
-                _sum_comparable(durations, events, is_comparable)), _sum_comparable(durations, events, is_comparable)
+        
     elif method == 'antolini':
         is_concordant = _is_concordant_antolini
         is_comparable = _is_comparable_antolini
-        ## update 07/21/2025 (YD): also return total number of comparable pairs 
-        return (_sum_concordant_disc(surv, durations, events, surv_idx, is_concordant) /
-                _sum_comparable(durations, events, is_comparable)), _sum_comparable(durations, events, is_comparable)
-    return ValueError(f"Need 'method' to be e.g. 'antolini', got '{method}'.")
+    else:
+        raise ValueError(f"Need 'method' to be 'adj_antolini' (default) or 'antolini', got '{method}'.")
+    
+    ## update 07/21/2025 (YD): also return total number of comparable pairs 
+    ## [update] 5/14/2026 (YD): return NA if data batch has no comparable pairs to avoid zero division errors 
+    n_pairs = _sum_comparable(durations, events, is_comparable)
+    if n_pairs == 0:
+        return np.nan, 0.0
+    
+    n_concordant = _sum_concordant_disc(surv, durations, events, surv_idx, is_concordant)
+    
+    return n_concordant / n_pairs, n_pairs
 

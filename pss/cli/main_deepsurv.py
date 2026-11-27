@@ -45,7 +45,7 @@ def run_with_config(config_path):
     # =============== Load Config ================  
     with open(config_path) as f:
         config = json.load(f)
-    # config_path = "configs/BE10Asso00_normNone/BE10Asso00_normNone-linear-moderate.json"
+    
     # ============== Setup Logging ===============
     # today = datetime.now().strftime("%m%d%y")
     log_filename = f"{config['batchNormType']}-{config['dataName']}.log"

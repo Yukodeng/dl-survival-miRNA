@@ -202,21 +202,26 @@ class EvalSurv:
         c_index_ls , n_pairs_ls = np.zeros(len(batches)), np.zeros(len(batches))
         
         for i, batch in enumerate(batches):
-            # Filter data by batch
-            mask = (batch_indices == batch)
+            
+            mask = (batch_indices == batch) # Filter data by batch
             if mask.sum() == 0:
                 continue  # skip empty batch
+            
             batch_durations = self.durations[mask]
             batch_events = self.events[mask]
             batch_surv = self.surv.iloc[:, mask]
             if batch_events.sum() == 0:
-                continue
+                continue  # skip batch with 0 events
             
-            # Compute concordance for the current batch
             c_index_batch, n_pairs_batch = concordance_td(
                 batch_durations, batch_events, batch_surv.values,
                 self.idx_at_times(batch_durations), method=method
-            )
+            )             # Compute concordance for the current batch
+
+            
+            if (n_pairs_batch == 0) or np.isnan(c_index_batch):
+                continue  # skip batch with 0 comparable pairs
+        
             n_pairs_ls[i] = n_pairs_batch
             c_index_ls[i] = c_index_batch
             

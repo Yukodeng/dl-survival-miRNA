@@ -31,3 +31,5 @@ results/
 preprocessing-MSK-sarcoma-data.R
 parametric-data-evaluation.R
 test.*.json
+*ignore*
+!.gitignore

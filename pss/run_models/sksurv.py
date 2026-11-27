@@ -6,11 +6,12 @@ from typing import Dict, Any
 
 from sklearn.model_selection import StratifiedKFold
 from sksurv.metrics import integrated_brier_score
-from sksurv.linear_model import CoxnetSurvivalAnalysis
+from sksurv.linear_model import CoxnetSurvivalAnalysis, CoxPHSurvivalAnalysis
 from sksurv.svm import FastKernelSurvivalSVM
 from sksurv.ensemble import RandomSurvivalForest, GradientBoostingSurvivalAnalysis
 
 from pss.run_models.common import TunablePipelineBase, ResultsWriterMixin, _model_string, _default_hp_space
+from pss.pycox.evaluation.metrics import predictive_deviance  # shared metric (same as deepsurv)
 from pss.utils import dataframe_to_scikitsurv_ds
 
 
@@ -20,6 +21,14 @@ MODEL_MAP = {
     "ssvm": FastKernelSurvivalSVM,
     "sgb": GradientBoostingSurvivalAnalysis
 }
+
+# Models whose predict()  already on the Cox log-hazard (linear predictor) scale
+# so it can be fed straight into the predictive deviance calculation:
+#   - coxnet: predict() = X @ beta (linear predictor)
+#   - sgb with loss="coxph": additive ensemble prediction is the log-hazard ratio
+# rsf / ssvm produce a monotone risk *ranking* with no hazard scale, so their
+# scores are recalibrated onto the log-hazard scale before computing deviance.
+_LOG_HAZARD_MODELS = {"coxnet", "sgb"}
 
 
 class MLSurvivalPipeline(TunablePipelineBase, ResultsWriterMixin):
@@ -116,6 +125,68 @@ class MLSurvivalPipeline(TunablePipelineBase, ResultsWriterMixin):
             
         return np.mean(scores)
     
+    # --------------------------------------------------
+    #  Predictive deviance (partial-likelihood based)
+    # --------------------------------------------------
+    def _risk_is_log_hazard(self, model) -> bool:
+        """Whether model.predict() is already on the Cox log-hazard scale."""
+        if self.model_type == "coxnet":
+            return True
+        if self.model_type == "sgb":
+            # only the coxph loss returns a log-hazard ratio; other losses
+            # (ipcwls / squared) predict on the time scale and are NOT valid here
+            return getattr(model, "loss", "coxph") == "coxph"
+        return self.model_type in _LOG_HAZARD_MODELS  # rsf / ssvm -> False
+ 
+ 
+    def _log_risk_scores(self, model, X_tr, X_te, y_tr):
+        """Return (log_risk_tr, log_risk_te) on the Cox log-hazard scale.
+ 
+        For coxnet / sgb(coxph) the model's linear predictor is used directly. 
+        For rsf / ssvm the raw risk score has no hazard scale, so it is recalibrated 
+        with a single univariate Cox fit on the *training* risk and directly applied 
+        to the test risk. See notes in the accompanying summary for the caveats.
+        """
+        risk_tr = np.asarray(model.predict(X_tr), dtype=float).reshape(-1)
+        risk_te = np.asarray(model.predict(X_te), dtype=float).reshape(-1)
+ 
+        if self._risk_is_log_hazard(model):
+            return risk_tr, risk_te
+ 
+        # --- recalibrate an arbitrary risk ranking onto the log-hazard scale ---
+        mu = float(np.mean(risk_tr))
+        sd = float(np.std(risk_tr))
+        sd = sd if sd > 0 else 1.0
+        z_tr = ((risk_tr - mu) / sd).reshape(-1, 1)
+        z_te = ((risk_te - mu) / sd).reshape(-1, 1)
+ 
+        cal = CoxPHSurvivalAnalysis()
+        cal.fit(z_tr, y_tr)
+        slope = float(cal.coef_[0])
+        return slope * z_tr.ravel(), slope * z_te.ravel()
+ 
+    def _predictive_deviance(self, model, df_tr, df_te, X_tr, X_te, y_tr):
+        """Single train/test predictive deviance (pooled, non-stratified).
+ 
+        Returns (tr_dev, te_dev). Uses the same ``predictive_deviance`` helper as
+        the DeepSurv pipeline so the metric definition is identical across models.
+        """
+        try:
+            lr_tr, lr_te = self._log_risk_scores(model, X_tr, X_te, y_tr)
+ 
+            dur_tr = df_tr[self.time_col].to_numpy(dtype=float)
+            evt_tr = df_tr[self.status_col].to_numpy(dtype=float)
+            dur_te = df_te[self.time_col].to_numpy(dtype=float)
+            evt_te = df_te[self.status_col].to_numpy(dtype=float)
+ 
+            # batch_id=None -> pooled (non-stratified) partial-likelihood deviance
+            tr_dev = float(predictive_deviance(lr_tr, dur_tr, evt_tr, None))
+            te_dev = float(predictive_deviance(lr_te, dur_te, evt_te, None))
+        except Exception as e:
+            print(f"[WARN] predictive deviance failed for {self.modelString}: {e}")
+            tr_dev = te_dev = float("nan")
+        return tr_dev, te_dev
+    
     # ---------------------------------------------
     # Train/Eval once using self.get_best_params()
     # ---------------------------------------------
@@ -147,22 +218,35 @@ class MLSurvivalPipeline(TunablePipelineBase, ResultsWriterMixin):
         duration = float(round(time.time() - start, 2))
         
         # ==================== Evaluation ====================
-        # C-index -------------------------
+        # C-index ---------------------------
         tr_c = float(model.score(Xtr, ytr))
         te_c = float(model.score(Xte, yte))
 
-        # IBS -----------------------------
-        try:
-            tmin = np.ceil(max(ytr[self.time_col].min(), yte[self.time_col].min()))
-            tmax = np.floor(min(ytr[self.time_col].max(), yte[self.time_col].max()))
-            times = np.linspace(tmin, tmax, 20)
+        # # IBS -----------------------------
+        # try:
+        #     tmin = np.ceil(max(ytr[self.time_col].min(), yte[self.time_col].min()))
+        #     tmax = np.floor(min(ytr[self.time_col].max(), yte[self.time_col].max()))
+        #     times = np.linspace(tmin, tmax, 20)
             
-            s_tr = np.asarray([[fn(t) for t in times] for fn in model.predict_survival_function(Xtr)])
-            s_te = np.asarray([[fn(t) for t in times] for fn in model.predict_survival_function(Xte)])
+        #     s_tr = np.asarray([[fn(t) for t in times] for fn in model.predict_survival_function(Xtr)])
+        #     s_te = np.asarray([[fn(t) for t in times] for fn in model.predict_survival_function(Xte)])
             
-            tr_brier = float(integrated_brier_score(ytr, ytr, s_tr, times))
-            te_brier = float(integrated_brier_score(ytr, yte, s_te, times))
-        except Exception:
-            tr_brier = te_brier = float("nan")
-
-        return duration, tr_brier, te_brier, tr_c, te_c
+        #     tr_brier = float(integrated_brier_score(ytr, ytr, s_tr, times))
+        #     te_brier = float(integrated_brier_score(ytr, yte, s_te, times))
+        # except Exception:
+        #     tr_brier = te_brier = float("nan")
+        
+        # Predictive deviance ---------------
+        # single pooled train/test metric per model (no stratified vs.
+        # non-stratified split for the ML models)
+        tr_dev, te_dev = self._predictive_deviance(model, df_tr, df_te, Xtr, Xte, ytr)
+ 
+        # stratified/non-stratified counterparts left as NaN (not computed here)
+        te_dev_add = np.nan
+        te_c_add = np.nan
+         
+        return (
+            duration,
+            float(tr_dev), float(te_dev_add), float(te_dev),
+            float(tr_c),   float(te_c_add),   float(te_c),
+        )

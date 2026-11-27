@@ -10,7 +10,8 @@ from sklearn_pandas import DataFrameMapper
 import torch
 import torchtuples as tt
 from pss.pycox.models.cox import CoxPH, CoxPHStratified, StratifiedDataset
-from pss.pycox.evaluation.eval_surv import EvalSurv
+# from pss.pycox.evaluation.eval_surv import EvalSurv
+from pss.pycox.evaluation.metrics import concordance_index, predictive_deviance
 from pss.run_models.common import TunablePipelineBase, ResultsWriterMixin, _model_string, _default_hp_space
 
 
@@ -80,8 +81,8 @@ class DeepSurvPipeline(TunablePipelineBase, ResultsWriterMixin):
             tr_df, val_df = df.iloc[train_index, :], df.iloc[val_index, :]
 
             *_, val_c = self._trainer(tr_df, val_df, 
-                                     params=full_params,
-                                     verbose=False)
+                                      params=full_params,
+                                      verbose=False)
             val_c_indexes.append(float(val_c))
             
         return float(np.mean(val_c_indexes))
@@ -124,11 +125,10 @@ class DeepSurvPipeline(TunablePipelineBase, ResultsWriterMixin):
         Returns:
             duration: float 
                 Training time in seconds.
-            tr_c_index, val_c_index: float
+            tr_c_index, val_c_index, val_c_index_s: float
                 Harrell's concordance index scores.
-            tr_brier, val_brier: float 
-                Integrated Brier scores calculated at 50 time points
-                selected evenly throughout min and max survival time in the train and test data.
+            tr_pred_dev, val_pred_dev, val_pred_dev_s: float 
+                Predictive deviance scores (-2 * log likelihood).
         """
         # ==================== Prepare data ====================
         def _parse_num_nodes(s):
@@ -263,45 +263,69 @@ class DeepSurvPipeline(TunablePipelineBase, ResultsWriterMixin):
         durations_val_np   = durations_val.detach().cpu().numpy()
         events_train_np    = events_train.detach().cpu().numpy()
         events_val_np      = events_val.detach().cpu().numpy()
-        batch_ids_train_np = batch_ids_train.detach().cpu().numpy()
-        batch_ids_val_np   = batch_ids_val.detach().cpu().numpy()
-
-        # Compute baseline hazards (single stratum or per-batch)
-        if self.is_stratified:
-            _ = model.compute_baseline_hazards(input=x_train_np, target=(durations_train_np, events_train_np), batch_ids=batch_ids_train_np)   
-            tr_surv  = model.predict_surv_df(x_train_np, batch_ids=batch_ids_train_np)
-            val_surv = model.predict_surv_df(x_val_np, batch_ids=batch_ids_val_np)
-        else:
-            _ = model.compute_baseline_hazards(input=x_train_np, target=(durations_train_np, events_train_np)) 
-            tr_surv  = model.predict_surv_df(x_train_np)
-            val_surv = model.predict_surv_df(x_val_np)  
-            
-        # Initialize EvalSurv objects 
-        tr_ev = EvalSurv(tr_surv, durations_train_np, events_train_np, censor_surv='km')
-        val_ev = EvalSurv(val_surv, durations_val_np, events_val_np, censor_surv='km')
+        # [NOTE] Use stratified evaluation only when this model run is stratified.
+        batch_ids_train_np = batch_ids_train.detach().cpu().numpy() if self.is_stratified else None
+        batch_ids_val_np   = batch_ids_val.detach().cpu().numpy() if self.is_stratified else None
+        # [NOTE] But for now add both versions for testing purpose.
+        batch_ids_val_add  = None if self.is_stratified else batch_ids_val.detach().cpu().numpy()
         
-        # Concordance index (C-index) --------------
-        if self.is_stratified:
-            tr_c_index  = tr_ev.stratified_concordance_td(batch_indices=batch_ids_train_np) 
-            val_c_index = val_ev.stratified_concordance_td(batch_indices=batch_ids_val_np) 
-        else:
-            tr_c_index, _  = tr_ev.concordance_td() 
-            val_c_index, _ = val_ev.concordance_td() 
+        # Predicted log-risk ----------------
         
-        # Integrated Brier score (IBS) -------------
-        min_surv = np.ceil(max(np.min(durations_train_np), np.min(durations_val_np)))
-        max_surv = np.floor(min(np.max(durations_train_np), np.max(durations_val_np)))
-        times = np.linspace(min_surv, max_surv, 20)
+        # model.predict returns log partial hazards / log risk
+        # Do not exponentiate for predictive deviance
+        tr_log_risk = model.predict(x_train_np, batch_size=batch_size, numpy=True, eval_=True).reshape(-1)
+        val_log_risk = model.predict(x_val_np, batch_size=batch_size, numpy=True, eval_=True).reshape(-1)
         
-        if self.is_stratified:
-            tr_brier  = tr_ev.stratified_integrated_brier_score(time_grid=times, batch_indices=batch_ids_train_np) 
-            val_brier = val_ev.stratified_integrated_brier_score(time_grid=times, batch_indices=batch_ids_val_np)
-        else:
-            tr_brier  = tr_ev.integrated_brier_score(time_grid=times) 
-            val_brier = val_ev.integrated_brier_score(time_grid=times) 
-
-        return float(duration), float(tr_brier), float(val_brier), float(tr_c_index), float(val_c_index)
-    
+        # Concordance index ----------------
+        
+        tr_c_index = concordance_index(
+            durations_train_np,
+            events_train_np,
+            tr_log_risk,
+            batch_ids_train_np
+        )
+        val_c_index = concordance_index(
+            durations_val_np,
+            events_val_np,
+            val_log_risk,
+            batch_ids_val_np
+        )
+        # [NEW 6/2026] stratified/non-stratified test c-index
+        val_c_index_add = concordance_index(
+            durations_val_np,
+            events_val_np,
+            val_log_risk,
+            batch_ids_val_add
+        )
+        
+        # Predictive deviance --------------
+        
+        tr_pred_dev = predictive_deviance(
+            tr_log_risk,
+            durations_train_np,
+            events_train_np,
+            batch_ids_train_np
+        )
+        val_pred_dev = predictive_deviance(
+            val_log_risk,
+            durations_val_np,
+            events_val_np,
+            batch_ids_val_np
+        )
+        # [NEW 6/2026] stratified/non-stratified test pred dev
+        val_pred_dev_add = predictive_deviance(
+            val_log_risk,
+            durations_val_np,
+            events_val_np,
+            batch_ids_val_add
+        )
+        
+        return (
+            float(duration), 
+            float(tr_pred_dev), float(val_pred_dev_add), float(val_pred_dev),
+            float(tr_c_index), float(val_c_index_add), float(val_c_index)
+        )
+        
     # -------------------------------------------------------------
     # Train/Eval once using MLP _trainer() with self._best_params()
     # -------------------------------------------------------------

@@ -30,10 +30,10 @@ def run_with_args(args):
         is_stratified=args.is_stratified
     )
     
-    subset_sizes = [int(x) for x in args.subsets.split(",")] if args.subsets else [100, 200, 500, 1000, 2000, 5000, 10000]
+    subset_sizes = [int(x) for x in args.subsets.split(",")] if args.subsets else [100, 200, 500, 1000, 5000]
     runs_per_size = [int(x) for x in args.runs.split(",")] if args.runs else [20]*len(subset_sizes)
     run_seeds = [int(x) for x in args.seeds.split(",")] if args.seeds else None
-    splits_per_size = [int(x) for x in args.splits.split(",")] if args.splits else [3,5,5,5,10,10,10]
+    splits_per_size = [int(x) for x in args.splits.split(",")] if args.splits else [3,5,5,5,10]
     trials_per_size = [int(x) for x in args.trials.split(",")] if args.trials else [20]*len(subset_sizes)
     
     logger.info("Launching training pipeline with subset sizes %s..." % subset_sizes)
@@ -67,15 +67,15 @@ def main():
     parser.add_argument("--modelType", type=str, required=True, choices=["coxnet", "ssvm", "rsf", "sgb"], help="Model type")
     parser.add_argument("--keywords", type=str, default="", help="Keywords for input file search, comma-separated (optional)")
     parser.add_argument("--keep_batch", action="store_true", help="Keep batch column when loading input data", default=True)
-    parser.add_argument("--subsets", type=str, help="Comma-separated training subset sizes (e.g., 100,500,1000,2000,5000,10000)")
+    parser.add_argument("--subsets", type=str, help="Comma-separated training subset sizes (e.g., 100,200,500,1000,5000)")
     parser.add_argument("--runs", type=str, help="Comma-separated runs per size (default 20 each)")
     parser.add_argument("--seeds", type=str, default=None, help="Comma-separated list of integer seeds for each run (e.g., ``5,6,7,8,9``)")
-    parser.add_argument("--splits", type=str, help="Comma-separated k-fold splits per size (e.g., 3,5,5,10,10,10)")
+    parser.add_argument("--splits", type=str, help="Comma-separated k-fold splits per size (e.g., 3,5,5,5,10)")
     parser.add_argument("--trials", type=str, help="Comma-separated trials per size (default 30 each)")
     parser.add_argument("--trial_threshold", type=int, default=30, help="Trial threshold for tuning reuse (default 30)")
     parser.add_argument("--n_jobs", type=int, help="Number of parallel jobs for Optuna (default 1)", default=1)
     parser.add_argument("--is_tune", action="store_true", help="Enable hyperparameter tuning with optuna (default: False)", default=False)
-    parser.add_argument("--is_save", action="store_true", help="Save results to file (default: False)", default=False)
+    parser.add_argument("--is_save", action="store_true", help="Save results to file (default: False)", default=True)
     parser.add_argument("--is_stratified", action="store_true", help="Fit batch-stratified models by inputting batch labels", default=False)
     parser.add_argument("--filePath", type=str, default=None, help="Output file pathway")
     parser.add_argument("--fileName", type=str, default=None, help="Output file name")
